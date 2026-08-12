@@ -78,16 +78,6 @@ struct LockOverlayView: View {
                             }
                         }
                     }
-
-                    // Dev mode skip button
-                    #if DEBUG
-                    Button("Skip (Dev)") {
-                        onDismiss()
-                    }
-                    .font(MakLockTypography.caption)
-                    .foregroundColor(MakLockColors.error)
-                    .padding(.top, 8)
-                    #endif
                 }
                 .padding(40)
                 .background(

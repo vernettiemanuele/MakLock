@@ -10,6 +10,7 @@ final class IdleMonitorService {
 
     private var timer: Timer?
     private let checkInterval: TimeInterval = 10
+    private var hasTriggeredCurrentIdlePeriod = false
 
     private init() {}
 
@@ -28,6 +29,7 @@ final class IdleMonitorService {
     func stopMonitoring() {
         timer?.invalidate()
         timer = nil
+        hasTriggeredCurrentIdlePeriod = false
     }
 
     /// Whether monitoring is active.
@@ -44,7 +46,15 @@ final class IdleMonitorService {
         let timeoutSeconds = TimeInterval(settings.idleTimeoutMinutes) * 60
         let idleSeconds = systemIdleTime()
 
+        if idleSeconds < timeoutSeconds {
+            hasTriggeredCurrentIdlePeriod = false
+            return
+        }
+
+        guard !hasTriggeredCurrentIdlePeriod else { return }
+
         if idleSeconds >= timeoutSeconds {
+            hasTriggeredCurrentIdlePeriod = true
             NSLog("[MakLock] Idle timeout reached (%.0fs idle, %.0fs threshold)", idleSeconds, timeoutSeconds)
             onIdleTimeoutReached?()
         }

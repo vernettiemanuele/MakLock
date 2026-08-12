@@ -32,7 +32,7 @@ final class SettingsAuthService {
     /// - Watch on wrist → bypass with toast
     /// - No auth method → bypass silently (safety valve)
     /// - Otherwise → native Touch ID dialog with macOS password fallback
-    func authenticate(completion: @escaping (Bool) -> Void) {
+    func authenticate(reason: String = "Access MakLock Settings", completion: @escaping (Bool) -> Void) {
         if hasNoAuthMethod {
             completion(true)
             return
@@ -54,7 +54,7 @@ final class SettingsAuthService {
         }
 
         AuthenticationService.shared.authenticateWithSystemFallback(
-            reason: "Access MakLock Settings"
+            reason: reason
         ) { result in
             switch result {
             case .success:

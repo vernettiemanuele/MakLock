@@ -21,6 +21,11 @@ final class AppMonitorService: ObservableObject {
     /// Prevents checkRunningApps from triggering duplicate prompts.
     private var pendingLockBundleIDs: Set<String> = []
 
+    /// Periodically checks authenticated apps because macOS does not emit a
+    /// reliable cross-app notification when another app closes its last visible window.
+    private var windowStateTimer: Timer?
+    private let windowStateCheckInterval: TimeInterval = 0.5
+
     private init() {}
 
     /// Start monitoring app launches and activations.
@@ -31,7 +36,7 @@ final class AppMonitorService: ObservableObject {
         workspace.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)
             .compactMap { $0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication }
             .sink { [weak self] app in
-                self?.handleAppEvent(app)
+                self?.handleAppEvent(app, event: .launch)
             }
             .store(in: &cancellables)
 
@@ -39,7 +44,7 @@ final class AppMonitorService: ObservableObject {
         workspace.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
             .compactMap { $0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication }
             .sink { [weak self] app in
-                self?.handleAppEvent(app)
+                self?.handleAppEvent(app, event: .activation)
             }
             .store(in: &cancellables)
 
@@ -56,9 +61,8 @@ final class AppMonitorService: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Monitor app deactivation — clear auth when user quits an app that stays
-        // alive in the background (e.g. Messages closes windows on Cmd+Q but process
-        // survives). Does NOT clear auth on Cmd+H (hide) or simple app switch.
+        // Monitor app deactivation — clear auth when user-visible app content
+        // disappears while the process stays alive in the Dock.
         workspace.notificationCenter.publisher(for: NSWorkspace.didDeactivateApplicationNotification)
             .compactMap { $0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication }
             .sink { [weak self] app in
@@ -72,14 +76,14 @@ final class AppMonitorService: ObservableObject {
                         self.authenticatedApps.remove(bundleID)
                         self.pendingLockBundleIDs.remove(bundleID)
                         NSLog("[MakLock] App terminated (deactivate check), auth cleared: %@", bundleID)
-                    } else if !app.isHidden && !self.appHasWindows(app) {
-                        self.authenticatedApps.remove(bundleID)
-                        self.pendingLockBundleIDs.remove(bundleID)
-                        NSLog("[MakLock] App quit (no windows), auth cleared: %@", bundleID)
+                    } else {
+                        self.clearAuthenticationIfNotUserVisible(app, bundleID: bundleID, reason: "deactivate check")
                     }
                 }
             }
             .store(in: &cancellables)
+
+        startWindowStateMonitoring()
 
         NSLog("[MakLock] App monitor started")
 
@@ -100,27 +104,29 @@ final class AppMonitorService: ObservableObject {
         guard settings.isProtectionEnabled else { return }
 
         let workspace = NSWorkspace.shared
-        for runningApp in workspace.runningApplications {
-            guard let bundleID = runningApp.bundleIdentifier else { continue }
-
-            if let protectedApp = protectedList.first(where: {
-                $0.bundleIdentifier == bundleID && $0.isEnabled
-            }) {
-                guard !authenticatedApps.contains(bundleID) else { continue }
-                guard !pendingLockBundleIDs.contains(bundleID) else { continue }
-                guard !OverlayWindowService.shared.isShowing else { continue }
-
-                NSLog("[MakLock] Found running protected app: %@ (%@)", protectedApp.name, bundleID)
-                detectedApp = protectedApp
-                onProtectedAppDetected?(protectedApp)
-                return // Only lock one at a time
-            }
+        guard let runningApp = workspace.frontmostApplication,
+              let bundleID = runningApp.bundleIdentifier,
+              let protectedApp = protectedList.first(where: {
+                  $0.bundleIdentifier == bundleID && $0.isEnabled
+              }) else {
+            return
         }
+
+        guard !authenticatedApps.contains(bundleID) else { return }
+        guard !pendingLockBundleIDs.contains(bundleID) else { return }
+        guard !OverlayWindowService.shared.isShowing else { return }
+        guard AppWindowInspector.hasUserVisibleWindow(for: runningApp) else { return }
+
+        NSLog("[MakLock] Found active protected app: %@ (%@)", protectedApp.name, bundleID)
+        pendingLockBundleIDs.insert(bundleID)
+        detectedApp = protectedApp
+        onProtectedAppDetected?(protectedApp)
     }
 
     /// Stop monitoring.
     func stopMonitoring() {
         cancellables.removeAll()
+        stopWindowStateMonitoring()
         NSLog("[MakLock] App monitor stopped")
     }
 
@@ -141,6 +147,7 @@ final class AppMonitorService: ObservableObject {
     /// Clear authentication for a specific app.
     func clearAuthentication(for bundleIdentifier: String) {
         authenticatedApps.remove(bundleIdentifier)
+        pendingLockBundleIDs.remove(bundleIdentifier)
     }
 
     /// Check if an app is currently authenticated.
@@ -148,26 +155,12 @@ final class AppMonitorService: ObservableObject {
         authenticatedApps.contains(bundleIdentifier)
     }
 
-    /// Check if an app has any normal-level windows (layer 0).
-    /// Returns false when an app was Cmd+Q'd but its process stayed alive.
-    private func appHasWindows(_ app: NSRunningApplication) -> Bool {
-        let pid = app.processIdentifier
-        guard let windowList = CGWindowListCopyWindowInfo(
-            [.optionAll], kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return true // Assume yes if we can't query
-        }
-        return windowList.contains { info in
-            guard let windowPID = info[kCGWindowOwnerPID as String] as? Int32,
-                  let windowLayer = info[kCGWindowLayer as String] as? Int else {
-                return false
-            }
-            // Layer 0 = normal window level (excludes menu extras, system UI)
-            return windowPID == pid && windowLayer == 0
-        }
+    private enum AppEvent {
+        case launch
+        case activation
     }
 
-    private func handleAppEvent(_ runningApp: NSRunningApplication) {
+    private func handleAppEvent(_ runningApp: NSRunningApplication, event: AppEvent) {
         guard let bundleID = runningApp.bundleIdentifier else { return }
 
         // Skip blacklisted system apps
@@ -192,9 +185,144 @@ final class AppMonitorService: ObservableObject {
         // Don't trigger if a prompt is already pending for this app
         guard !pendingLockBundleIDs.contains(bundleID) else { return }
 
+        // A protected app can be running in the Dock with no open window, or can
+        // relaunch in the background. That should lock its session, not interrupt
+        // the app the user is currently using with an overlay.
+        if event == .launch && !isForeground(runningApp) {
+            NSLog("[MakLock] Ignoring background launch for protected app: %@ (%@)", protectedApp.name, bundleID)
+            return
+        }
+
         NSLog("[MakLock] Protected app detected: %@ (%@)", protectedApp.name, bundleID)
         pendingLockBundleIDs.insert(bundleID)
         detectedApp = protectedApp
         onProtectedAppDetected?(protectedApp)
+    }
+
+    private func startWindowStateMonitoring() {
+        windowStateTimer?.invalidate()
+        windowStateTimer = Timer.scheduledTimer(withTimeInterval: windowStateCheckInterval, repeats: true) { [weak self] _ in
+            self?.refreshProtectedAppVisibilityState()
+        }
+    }
+
+    private func stopWindowStateMonitoring() {
+        windowStateTimer?.invalidate()
+        windowStateTimer = nil
+    }
+
+    private func refreshProtectedAppVisibilityState() {
+        clearAuthenticationsForNonVisibleApps()
+        triggerLockIfFrontmostProtectedAppNeedsAuth()
+    }
+
+    private func clearAuthenticationsForNonVisibleApps() {
+        guard !authenticatedApps.isEmpty else { return }
+
+        for bundleID in Array(authenticatedApps) {
+            guard let app = NSWorkspace.shared.runningApplications.first(where: {
+                $0.bundleIdentifier == bundleID
+            }) else {
+                authenticatedApps.remove(bundleID)
+                pendingLockBundleIDs.remove(bundleID)
+                continue
+            }
+
+            clearAuthenticationIfNotUserVisible(app, bundleID: bundleID, reason: "window state check")
+        }
+    }
+
+    private func triggerLockIfFrontmostProtectedAppNeedsAuth() {
+        let protectedList = Defaults.shared.protectedApps
+        let settings = Defaults.shared.appSettings
+
+        guard settings.isProtectionEnabled else { return }
+        guard !OverlayWindowService.shared.isShowing else { return }
+        guard let runningApp = NSWorkspace.shared.frontmostApplication,
+              let bundleID = runningApp.bundleIdentifier,
+              let protectedApp = protectedList.first(where: {
+                  $0.bundleIdentifier == bundleID && $0.isEnabled
+              }) else {
+            return
+        }
+        guard !authenticatedApps.contains(bundleID) else { return }
+        guard !pendingLockBundleIDs.contains(bundleID) else { return }
+        guard AppWindowInspector.hasUserVisibleWindow(for: runningApp) else { return }
+
+        NSLog("[MakLock] Frontmost protected app needs authentication: %@ (%@)", protectedApp.name, bundleID)
+        pendingLockBundleIDs.insert(bundleID)
+        detectedApp = protectedApp
+        onProtectedAppDetected?(protectedApp)
+    }
+
+    private func clearAuthenticationIfNotUserVisible(_ app: NSRunningApplication, bundleID: String, reason: String) {
+        guard authenticatedApps.contains(bundleID) else { return }
+        guard !app.isTerminated else {
+            authenticatedApps.remove(bundleID)
+            pendingLockBundleIDs.remove(bundleID)
+            return
+        }
+        guard !AppWindowInspector.hasUserVisibleWindow(for: app) else { return }
+
+        authenticatedApps.remove(bundleID)
+        pendingLockBundleIDs.remove(bundleID)
+        AppInactivityService.shared.cancelTimer(for: bundleID)
+        NSLog("[MakLock] App is not user-visible (%@), auth cleared: %@", reason, bundleID)
+    }
+
+    private func isForeground(_ app: NSRunningApplication) -> Bool {
+        guard let bundleID = app.bundleIdentifier else { return app.isActive }
+        return app.isActive || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID
+    }
+}
+
+enum AppWindowInspector {
+    static func hasUserVisibleWindow(for app: NSRunningApplication) -> Bool {
+        guard !app.isHidden else { return false }
+
+        let pid = app.processIdentifier
+        guard let windowList = CGWindowListCopyWindowInfo(
+            [.optionAll, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return true
+        }
+
+        return windowList.contains { info in
+            guard let windowPID = info[kCGWindowOwnerPID as String] as? Int32,
+                  windowPID == pid,
+                  let windowLayer = info[kCGWindowLayer as String] as? Int,
+                  windowLayer == 0 else {
+                return false
+            }
+
+            guard (info[kCGWindowIsOnscreen as String] as? Bool) == true else { return false }
+
+            let alpha = numericValue(info[kCGWindowAlpha as String]) ?? 1
+            guard alpha > 0.05 else { return false }
+
+            guard let bounds = info[kCGWindowBounds as String] as? [String: Any] else {
+                return true
+            }
+
+            let width = numericValue(bounds["Width"]) ?? 0
+            let height = numericValue(bounds["Height"]) ?? 0
+            return width >= 80 && height >= 80
+        }
+    }
+
+    private static func numericValue(_ value: Any?) -> Double? {
+        switch value {
+        case let number as NSNumber:
+            return number.doubleValue
+        case let value as Double:
+            return value
+        case let value as CGFloat:
+            return Double(value)
+        case let value as Int:
+            return Double(value)
+        default:
+            return nil
+        }
     }
 }

@@ -4,6 +4,8 @@ import UserNotifications
 /// Application delegate responsible for lifecycle and menu bar setup.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let menuBarController = MenuBarController()
+    private var hasApprovedTermination = false
+    private var isAuthenticatingTermination = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menuBarController.setup()
@@ -16,12 +18,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Show onboarding on first launch
         OnboardingWindowController.shared.showIfNeeded()
-
-        // Initialize safety manager and wire up panic key
-        SafetyManager.shared.onPanicKeyPressed = { [weak self] in
-            OverlayWindowService.shared.dismissAll()
-            self?.menuBarController.iconState = .idle
-        }
 
         // Initialize settings window controller (listens for openSettings notification)
         _ = SettingsWindowController.shared
@@ -71,7 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Wire up idle monitor → lock/close all running protected apps
         IdleMonitorService.shared.onIdleTimeoutReached = { [weak self] in
-            self?.lockOrCloseProtectedApps()
+            self?.lockOrCloseProtectedApps(showOverlays: false)
         }
 
         // Start idle monitoring if enabled
@@ -111,6 +107,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.lockOrCloseProtectedApps()
         }
 
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard Defaults.shared.appSettings.isProtectionEnabled else {
+            return .terminateNow
+        }
+
+        guard !hasApprovedTermination else {
+            return .terminateNow
+        }
+
+        guard !isAuthenticatingTermination else {
+            return .terminateCancel
+        }
+
+        isAuthenticatingTermination = true
+        SettingsAuthService.shared.authenticate(reason: "Quit MakLock") { [weak self] success in
+            guard let self else {
+                sender.reply(toApplicationShouldTerminate: false)
+                return
+            }
+
+            self.isAuthenticatingTermination = false
+            self.hasApprovedTermination = success
+            sender.reply(toApplicationShouldTerminate: success)
+        }
+
+        return .terminateLater
     }
 
     // MARK: - Lock / Close Helpers

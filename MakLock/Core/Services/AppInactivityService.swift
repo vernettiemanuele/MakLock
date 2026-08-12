@@ -84,6 +84,7 @@ final class AppInactivityService: ObservableObject {
 
         // Cancel existing timer if any
         cancelTimer(for: bundleID)
+        guard shouldStartCloseTimer(for: bundleID) else { return }
 
         let timeout = TimeInterval(Defaults.shared.appSettings.inactiveCloseMinutes) * 60
 
@@ -112,11 +113,32 @@ final class AppInactivityService: ObservableObject {
             return
         }
 
+        if !AppWindowInspector.hasUserVisibleWindow(for: app) {
+            AppMonitorService.shared.clearAuthentication(for: bundleID)
+            NSLog("[MakLock] Auto-close skipped for non-visible app, auth cleared: %@", bundleID)
+            return
+        }
+
         let name = app.localizedName ?? bundleID
         app.terminate()
         NSLog("[MakLock] Auto-closed inactive app: %@ (%@)", name, bundleID)
 
         // Clear authentication so overlay appears on next launch
         AppMonitorService.shared.clearAuthentication(for: bundleID)
+    }
+
+    private func shouldStartCloseTimer(for bundleID: String) -> Bool {
+        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) else {
+            AppMonitorService.shared.clearAuthentication(for: bundleID)
+            return false
+        }
+
+        guard AppWindowInspector.hasUserVisibleWindow(for: app) else {
+            AppMonitorService.shared.clearAuthentication(for: bundleID)
+            NSLog("[MakLock] Auto-close timer skipped for non-visible app, auth cleared: %@", bundleID)
+            return false
+        }
+
+        return true
     }
 }
